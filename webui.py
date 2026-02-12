@@ -16,6 +16,11 @@ import gradio as gr
 from preprocess.pipeline import PreprocessPipeline
 from soulxsinger.utils.file_utils import load_config
 from cli.inference import build_model as build_svs_model, process as svs_process
+from prompt_library import (
+    PromptPreset, GENRES, LANG_CODES, LANG_NAMES_TO_CODES,
+    load_manifest, create_prompt, delete_prompt, list_prompts,
+    get_prompt, build_prompt_name,
+)
 
 
 ROOT = Path(__file__).parent
@@ -311,6 +316,50 @@ _i18n_key2lang_dict = dict(
         en="Please upload both prompt audio and target audio",
         zh="请上传 Prompt 音频与 Target 音频",
     ),
+    # Custom Prompt Library i18n keys
+    custom_prompts_tab_label=dict(en="Custom Prompts", zh="自定义 Prompt 库"),
+    synthesis_tab_label=dict(en="Singing Synthesis", zh="歌声合成"),
+    cp_create_title=dict(en="Create New Prompt Preset", zh="创建新 Prompt 预设"),
+    cp_name_label=dict(en="Prompt name (e.g., en_rock)", zh="Prompt 名称（如 en_rock）"),
+    cp_language_label=dict(en="Language", zh="语种"),
+    cp_genre_label=dict(en="Genre / Style", zh="曲风 / 风格"),
+    cp_description_label=dict(en="Description (optional)", zh="描述（可选）"),
+    cp_audio_label=dict(en="Reference audio (singer voice)", zh="参考音频（歌手音色）"),
+    cp_metadata_label=dict(en="Prompt metadata JSON", zh="Prompt metadata JSON"),
+    cp_create_btn=dict(en="Save Prompt Preset", zh="保存 Prompt 预设"),
+    cp_create_success=dict(en="Prompt preset created: ", zh="Prompt 预设已创建："),
+    cp_create_fail=dict(en="Failed to create prompt preset", zh="创建 Prompt 预设失败"),
+    cp_browse_title=dict(en="Browse Prompt Library", zh="浏览 Prompt 库"),
+    cp_filter_language=dict(en="Filter by language", zh="按语种筛选"),
+    cp_filter_genre=dict(en="Filter by genre", zh="按曲风筛选"),
+    cp_all_option=dict(en="All", zh="全部"),
+    cp_refresh_btn=dict(en="Refresh", zh="刷新"),
+    cp_library_table_label=dict(en="Prompt Library", zh="Prompt 库"),
+    cp_select_label=dict(en="Selected prompt ID", zh="选中的 Prompt ID"),
+    cp_use_btn=dict(en="Use Selected Prompt for Synthesis", zh="使用选中 Prompt 进行合成"),
+    cp_delete_btn=dict(en="Delete Selected", zh="删除选中"),
+    cp_delete_success=dict(en="Prompt deleted", zh="Prompt 已删除"),
+    cp_delete_fail=dict(en="Failed to delete prompt", zh="删除 Prompt 失败"),
+    cp_preview_audio_label=dict(en="Preview audio", zh="预览音频"),
+    cp_auto_preprocess_label=dict(en="Auto-preprocess audio (generate metadata)", zh="自动预处理音频（生成 metadata）"),
+    cp_lyric_lang_label=dict(en="Lyric language (for auto-preprocess)", zh="歌词语种（用于自动预处理）"),
+    cp_vocal_sep_label=dict(en="Vocal separation (for auto-preprocess)", zh="人声分离（用于自动预处理）"),
+    cp_no_selection=dict(en="No prompt selected", zh="未选中任何 Prompt"),
+    cp_status_label=dict(en="Status", zh="状态"),
+    cp_how_it_works_title=dict(en="How Custom Prompts Work", zh="自定义 Prompt 工作原理"),
+    cp_how_it_works_body=dict(
+        en="**Custom prompts** let you save reference voices tagged by language and genre (e.g., `en_rock`, `zh_pop`). "
+           "Upload a singer's audio clip, preprocess it to extract metadata, then save it as a reusable preset. "
+           "When synthesizing, select a preset to use as the voice timbre source instead of uploading each time.\n\n"
+           "**To train a style:** Curate multiple high-quality reference clips for a genre. "
+           "The zero-shot model clones the timbre from the reference, so the best \"training\" is selecting "
+           "a clear, representative vocal sample in the desired style.",
+        zh="**自定义 Prompt** 允许你保存按语种和曲风标记的参考音色（如 `en_rock`、`zh_pop`）。"
+           "上传歌手音频，预处理提取 metadata，然后保存为可复用预设。"
+           "合成时可直接选择预设作为音色来源，无需每次重新上传。\n\n"
+           "**训练风格的方法：** 为某个曲风准备多个高质量参考片段。"
+           "零样本模型从参考音频克隆音色，所以最佳「训练」方式是选择清晰、具有代表性的目标风格人声样本。",
+    ),
     # Instruction panel (workflow description)
     instruction_title=dict(en="Usage", zh="使用说明"),
     instruction_p1=dict(
@@ -486,6 +535,132 @@ def _instruction_md() -> str:
     ])
 
 
+def _get_genre_choices():
+    return [(g.capitalize(), g) for g in GENRES]
+
+
+def _get_cp_language_choices():
+    return [
+        (i18n("lyric_lang_mandarin"), "Mandarin"),
+        (i18n("lyric_lang_cantonese"), "Cantonese"),
+        (i18n("lyric_lang_english"), "English"),
+    ]
+
+
+def _refresh_prompt_table(filter_lang, filter_genre):
+    """Return a list-of-lists for the Dataframe component."""
+    lang = filter_lang if filter_lang and filter_lang != "All" else None
+    genre = filter_genre if filter_genre and filter_genre != "All" else None
+    presets = list_prompts(language=lang, genre=genre)
+    rows = []
+    for p in presets:
+        status = "OK" if p.is_valid() else "Missing files"
+        rows.append([p.id, p.name, p.language, p.genre, p.description, status])
+    return rows
+
+
+def _create_prompt_handler(
+    name, language, genre, audio_path, metadata_path,
+    description, auto_preprocess, lyric_lang, vocal_sep,
+):
+    """Create a new prompt preset. Optionally auto-preprocess the audio first."""
+    try:
+        if isinstance(audio_path, tuple):
+            audio_path = audio_path[0]
+        if not audio_path or not os.path.isfile(audio_path):
+            return i18n("cp_create_fail") + ": no audio file", _refresh_prompt_table(None, None)
+
+        if not name:
+            name = build_prompt_name(language, genre)
+
+        if auto_preprocess and (metadata_path is None or not os.path.isfile(str(metadata_path) if not isinstance(metadata_path, tuple) else str(metadata_path[0]))):
+            # Run preprocess on the audio to generate metadata
+            import tempfile
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp_path = Path(tmpdir)
+                audio_dir = tmp_path / "audio"
+                audio_dir.mkdir()
+
+                import librosa as _lr
+                import soundfile as _sf
+                audio_data, _ = _lr.load(audio_path, sr=44100, mono=True)
+                audio_data = audio_data[:30 * 44100]  # limit to 30s
+                wav_path = audio_dir / "prompt.wav"
+                _sf.write(str(wav_path), audio_data, 44100)
+
+                APP_STATE.preprocess_pipeline.save_dir = str(tmp_path / "transcriptions")
+                APP_STATE.preprocess_pipeline.run(
+                    audio_path=str(wav_path),
+                    vocal_sep=vocal_sep,
+                    max_merge_duration=20000,
+                    language=lyric_lang or "Mandarin",
+                )
+                generated_meta = tmp_path / "transcriptions" / "metadata.json"
+                if generated_meta.exists():
+                    metadata_path = str(generated_meta)
+                else:
+                    return i18n("cp_create_fail") + ": preprocessing failed", _refresh_prompt_table(None, None)
+
+        meta_resolved = metadata_path
+        if isinstance(meta_resolved, tuple):
+            meta_resolved = meta_resolved[0]
+        if not meta_resolved or not os.path.isfile(str(meta_resolved)):
+            return i18n("cp_create_fail") + ": no metadata file", _refresh_prompt_table(None, None)
+
+        preset = create_prompt(
+            name=name,
+            language=language,
+            genre=genre,
+            audio_src_path=audio_path,
+            metadata_src_path=str(meta_resolved),
+            description=description,
+        )
+        return (
+            i18n("cp_create_success") + preset.display_name,
+            _refresh_prompt_table(None, None),
+        )
+    except Exception as e:
+        return i18n("cp_create_fail") + f": {e}", _refresh_prompt_table(None, None)
+
+
+def _delete_prompt_handler(selected_id):
+    if not selected_id:
+        return i18n("cp_no_selection"), _refresh_prompt_table(None, None)
+    ok = delete_prompt(selected_id)
+    if ok:
+        return i18n("cp_delete_success"), _refresh_prompt_table(None, None)
+    return i18n("cp_delete_fail"), _refresh_prompt_table(None, None)
+
+
+def _use_prompt_handler(selected_id):
+    """Load a custom prompt preset's audio and metadata for use in synthesis."""
+    if not selected_id:
+        return None, None, i18n("cp_no_selection")
+    preset = get_prompt(selected_id)
+    if preset is None or not preset.is_valid():
+        return None, None, i18n("cp_no_selection")
+    return str(preset.audio_path), str(preset.metadata_path), f"Loaded: {preset.display_name}"
+
+
+def _preview_prompt_handler(selected_id):
+    """Return the audio path for preview."""
+    if not selected_id:
+        return None
+    preset = get_prompt(selected_id)
+    if preset is None or not preset.is_valid():
+        return None
+    return str(preset.audio_path)
+
+
+def _on_table_select(evt: gr.SelectData, table_data):
+    """When a row in the prompt table is selected, extract the ID."""
+    if evt.index is not None and table_data:
+        row_idx = evt.index[0] if isinstance(evt.index, (list, tuple)) else evt.index
+        if 0 <= row_idx < len(table_data):
+            return table_data[row_idx][0]  # ID is first column
+    return ""
+
+
 def render_interface() -> gr.Blocks:
     with gr.Blocks(title="SoulX-Singer 歌声合成Demo", theme=gr.themes.Default()) as page:
         gr.HTML(
@@ -538,127 +713,278 @@ def render_interface() -> gr.Blocks:
                 elem_id="lang_choice_radio",
             )
 
-        # Instruction panel (usage workflow); updates on language change
-        instruction_md = gr.Markdown(f"### {i18n('instruction_title')}\n\n{_instruction_md()}")
+        # ── Tabs: Synthesis + Custom Prompts ──
+        with gr.Tabs():
+            # ════════════════════════════════════════════
+            # Tab 1: Singing Synthesis (original UI)
+            # ════════════════════════════════════════════
+            with gr.TabItem(i18n("synthesis_tab_label"), id="synthesis_tab") as synthesis_tab:
+                # Instruction panel (usage workflow); updates on language change
+                instruction_md = gr.Markdown(f"### {i18n('instruction_title')}\n\n{_instruction_md()}")
 
-        # Reference examples — at the front of operations (handler registered after components exist)
-        skip_clear_metadata_count = gr.State(0)
-        with gr.Row():
-            _example_choices = [i18n("example_choice_0"), i18n("example_choice_1"), i18n("example_choice_2"), i18n("example_choice_3"), i18n("example_choice_4")]
-            example_choice = gr.Dropdown(
-                label=i18n("examples_label"),
-                choices=_example_choices,
-                value=_example_choices[0],
-                interactive=True,
-            )
+                # Reference examples — at the front of operations (handler registered after components exist)
+                skip_clear_metadata_count = gr.State(0)
+                with gr.Row():
+                    _example_choices = [i18n("example_choice_0"), i18n("example_choice_1"), i18n("example_choice_2"), i18n("example_choice_3"), i18n("example_choice_4")]
+                    example_choice = gr.Dropdown(
+                        label=i18n("examples_label"),
+                        choices=_example_choices,
+                        value=_example_choices[0],
+                        interactive=True,
+                    )
 
-        # Step 1: Transcription (audio → metadata)
-        with gr.Row(equal_height=True):
-            with gr.Column(scale=1):
-                prompt_audio = gr.Audio(
-                    label=i18n("prompt_audio_label"),
-                    type="filepath",
-                    editable=False,
-                    interactive=True,
+                # Step 1: Transcription (audio → metadata)
+                with gr.Row(equal_height=True):
+                    with gr.Column(scale=1):
+                        prompt_audio = gr.Audio(
+                            label=i18n("prompt_audio_label"),
+                            type="filepath",
+                            editable=False,
+                            interactive=True,
+                        )
+                    with gr.Column(scale=1):
+                        target_audio = gr.Audio(
+                            label=i18n("target_audio_label"),
+                            type="filepath",
+                            editable=False,
+                            interactive=True,
+                        )
+                with gr.Row(equal_height=True):
+                    prompt_lyric_lang = gr.Dropdown(
+                        label=i18n("prompt_lyric_lang_label"),
+                        choices=get_lyric_lang_choices(),
+                        value="Mandarin",
+                        interactive=True,
+                        scale=1,
+                    )
+                    target_lyric_lang = gr.Dropdown(
+                        label=i18n("target_lyric_lang_label"),
+                        choices=get_lyric_lang_choices(),
+                        value="Mandarin",
+                        interactive=True,
+                        scale=1,
+                    )
+                    prompt_vocal_sep = gr.Checkbox(
+                        label=i18n("prompt_vocal_sep_label"),
+                        value=False,
+                        interactive=True,
+                        scale=1,
+                    )
+                    target_vocal_sep = gr.Checkbox(
+                        label=i18n("target_vocal_sep_label"),
+                        value=True,
+                        interactive=True,
+                        scale=1,
+                    )
+                with gr.Row():
+                    transcription_btn = gr.Button(
+                        value=i18n("transcription_btn_label"),
+                        variant="primary",
+                        size="lg",
+                    )
+
+                # Edit tutorial link (gr.HTML supports links; component labels do not)
+                metadata_tutorial_html = gr.HTML(value=i18n("edit_tutorial_html"))
+                # Synthesis: params row, then synthesis button on next row
+                with gr.Row(equal_height=True):
+                    prompt_metadata = gr.File(
+                        label=i18n("prompt_meta_label"),
+                        type="filepath",
+                        file_types=[".json"],
+                        interactive=True,
+                    )
+                    target_metadata = gr.File(
+                        label=i18n("target_meta_label"),
+                        type="filepath",
+                        file_types=[".json"],
+                        interactive=True,
+                    )
+                    control_radio = gr.Radio(
+                        choices=["melody", "score"],
+                        value="score",
+                        label=i18n("control_type_label"),
+                        scale=1,
+                    )
+                    auto_shift = gr.Checkbox(
+                        label=i18n("auto_shift_label"),
+                        value=True,
+                        interactive=True,
+                        scale=1,
+                    )
+                    pitch_shift = gr.Number(
+                        label=i18n("pitch_shift_label"),
+                        value=0,
+                        minimum=-36,
+                        maximum=36,
+                        step=1,
+                        interactive=True,
+                        scale=1,
+                    )
+                    seed_input = gr.Number(
+                        label=i18n("seed_label"),
+                        value=12306,
+                        step=1,
+                        interactive=True,
+                        scale=1,
+                    )
+                with gr.Row():
+                    synthesis_btn = gr.Button(
+                        value=i18n("synthesis_btn_label"),
+                        variant="primary",
+                        size="lg",
+                    )
+                with gr.Row():
+                    output_audio = gr.Audio(
+                        label=i18n("generated_audio_label"),
+                        type="filepath",
+                        interactive=False,
+                    )
+
+            # ════════════════════════════════════════════
+            # Tab 2: Custom Prompts Library
+            # ════════════════════════════════════════════
+            with gr.TabItem(i18n("custom_prompts_tab_label"), id="custom_prompts_tab") as custom_prompts_tab:
+                gr.Markdown(f"### {i18n('cp_how_it_works_title')}\n\n{i18n('cp_how_it_works_body')}")
+
+                with gr.Accordion(i18n("cp_create_title"), open=False):
+                    with gr.Row(equal_height=True):
+                        cp_name = gr.Textbox(
+                            label=i18n("cp_name_label"),
+                            placeholder="en_rock",
+                            interactive=True,
+                            scale=2,
+                        )
+                        cp_language = gr.Dropdown(
+                            label=i18n("cp_language_label"),
+                            choices=_get_cp_language_choices(),
+                            value="English",
+                            interactive=True,
+                            scale=1,
+                        )
+                        cp_genre = gr.Dropdown(
+                            label=i18n("cp_genre_label"),
+                            choices=_get_genre_choices(),
+                            value="rock",
+                            interactive=True,
+                            allow_custom_value=True,
+                            scale=1,
+                        )
+                    cp_description = gr.Textbox(
+                        label=i18n("cp_description_label"),
+                        placeholder="Raspy male rock vocal, high energy",
+                        interactive=True,
+                    )
+                    with gr.Row(equal_height=True):
+                        cp_audio = gr.Audio(
+                            label=i18n("cp_audio_label"),
+                            type="filepath",
+                            editable=False,
+                            interactive=True,
+                            scale=2,
+                        )
+                        cp_metadata = gr.File(
+                            label=i18n("cp_metadata_label"),
+                            type="filepath",
+                            file_types=[".json"],
+                            interactive=True,
+                            scale=1,
+                        )
+                    with gr.Row(equal_height=True):
+                        cp_auto_preprocess = gr.Checkbox(
+                            label=i18n("cp_auto_preprocess_label"),
+                            value=True,
+                            interactive=True,
+                            scale=1,
+                        )
+                        cp_lyric_lang = gr.Dropdown(
+                            label=i18n("cp_lyric_lang_label"),
+                            choices=_get_cp_language_choices(),
+                            value="English",
+                            interactive=True,
+                            scale=1,
+                        )
+                        cp_vocal_sep = gr.Checkbox(
+                            label=i18n("cp_vocal_sep_label"),
+                            value=False,
+                            interactive=True,
+                            scale=1,
+                        )
+                    with gr.Row():
+                        cp_create_btn = gr.Button(
+                            value=i18n("cp_create_btn"),
+                            variant="primary",
+                            size="lg",
+                        )
+                    cp_create_status = gr.Textbox(
+                        label=i18n("cp_status_label"),
+                        interactive=False,
+                    )
+
+                gr.Markdown(f"### {i18n('cp_browse_title')}")
+                with gr.Row(equal_height=True):
+                    cp_filter_lang = gr.Dropdown(
+                        label=i18n("cp_filter_language"),
+                        choices=[("All", "All")] + _get_cp_language_choices(),
+                        value="All",
+                        interactive=True,
+                        scale=1,
+                    )
+                    cp_filter_genre = gr.Dropdown(
+                        label=i18n("cp_filter_genre"),
+                        choices=[("All", "All")] + _get_genre_choices(),
+                        value="All",
+                        interactive=True,
+                        allow_custom_value=True,
+                        scale=1,
+                    )
+                    cp_refresh_btn = gr.Button(
+                        value=i18n("cp_refresh_btn"),
+                        size="sm",
+                        scale=1,
+                    )
+
+                cp_table = gr.Dataframe(
+                    headers=["ID", "Name", "Language", "Genre", "Description", "Status"],
+                    datatype=["str", "str", "str", "str", "str", "str"],
+                    value=_refresh_prompt_table(None, None),
+                    label=i18n("cp_library_table_label"),
+                    interactive=False,
+                    wrap=True,
                 )
-            with gr.Column(scale=1):
-                target_audio = gr.Audio(
-                    label=i18n("target_audio_label"),
-                    type="filepath",
-                    editable=False,
+                cp_selected_id = gr.Textbox(
+                    label=i18n("cp_select_label"),
                     interactive=True,
+                    placeholder="Click a row above or paste an ID",
                 )
-        with gr.Row(equal_height=True):
-            prompt_lyric_lang = gr.Dropdown(
-                label=i18n("prompt_lyric_lang_label"),
-                choices=get_lyric_lang_choices(),
-                value="Mandarin",
-                interactive=True,
-                scale=1,
-            )
-            target_lyric_lang = gr.Dropdown(
-                label=i18n("target_lyric_lang_label"),
-                choices=get_lyric_lang_choices(),
-                value="Mandarin",
-                interactive=True,
-                scale=1,
-            )
-            prompt_vocal_sep = gr.Checkbox(
-                label=i18n("prompt_vocal_sep_label"),
-                value=False,
-                interactive=True,
-                scale=1,
-            )
-            target_vocal_sep = gr.Checkbox(
-                label=i18n("target_vocal_sep_label"),
-                value=True,
-                interactive=True,
-                scale=1,
-            )
-        with gr.Row():
-            transcription_btn = gr.Button(
-                value=i18n("transcription_btn_label"),
-                variant="primary",
-                size="lg",
-            )
 
-        # Edit tutorial link (gr.HTML supports links; component labels do not)
-        metadata_tutorial_html = gr.HTML(value=i18n("edit_tutorial_html"))
-        # Synthesis: params row, then synthesis button on next row
-        with gr.Row(equal_height=True):
-            prompt_metadata = gr.File(
-                label=i18n("prompt_meta_label"),
-                type="filepath",
-                file_types=[".json"],
-                interactive=True,
-            )
-            target_metadata = gr.File(
-                label=i18n("target_meta_label"),
-                type="filepath",
-                file_types=[".json"],
-                interactive=True,
-            )
-            control_radio = gr.Radio(
-                choices=["melody", "score"],
-                value="score",
-                label=i18n("control_type_label"),
-                scale=1,
-            )
-            auto_shift = gr.Checkbox(
-                label=i18n("auto_shift_label"),
-                value=True,
-                interactive=True,
-                scale=1,
-            )
-            pitch_shift = gr.Number(
-                label=i18n("pitch_shift_label"),
-                value=0,
-                minimum=-36,
-                maximum=36,
-                step=1,
-                interactive=True,
-                scale=1,
-            )
-            seed_input = gr.Number(
-                label=i18n("seed_label"),
-                value=12306,
-                step=1,
-                interactive=True,
-                scale=1,
-            )
-        with gr.Row():
-            synthesis_btn = gr.Button(
-                value=i18n("synthesis_btn_label"),
-                variant="primary",
-                size="lg",
-            )
-        with gr.Row():
-            output_audio = gr.Audio(
-                label=i18n("generated_audio_label"),
-                type="filepath",
-                interactive=False,
-            )
+                with gr.Row(equal_height=True):
+                    cp_preview_audio = gr.Audio(
+                        label=i18n("cp_preview_audio_label"),
+                        type="filepath",
+                        interactive=False,
+                        scale=2,
+                    )
+                with gr.Row(equal_height=True):
+                    cp_use_btn = gr.Button(
+                        value=i18n("cp_use_btn"),
+                        variant="primary",
+                        size="lg",
+                        scale=2,
+                    )
+                    cp_delete_btn = gr.Button(
+                        value=i18n("cp_delete_btn"),
+                        variant="stop",
+                        size="lg",
+                        scale=1,
+                    )
+                cp_action_status = gr.Textbox(
+                    label=i18n("cp_status_label"),
+                    interactive=False,
+                )
 
+        # ── Event handlers ──
+
+        # Synthesis tab handlers
         example_choice.change(
             fn=_load_example,
             inputs=[example_choice],
@@ -682,6 +1008,8 @@ def render_interface() -> gr.Blocks:
             global global_lang
             global_lang = ["zh", "en"][lang]
             choices = get_lyric_lang_choices()
+            cp_lang_choices = _get_cp_language_choices()
+            cp_genre_choices = _get_genre_choices()
             return [
                 gr.update(label=i18n("prompt_audio_label")),
                 gr.update(label=i18n("target_audio_label")),
@@ -706,6 +1034,13 @@ def render_interface() -> gr.Blocks:
                     value=i18n("example_choice_0"),
                 ),
                 gr.update(value=f"### {i18n('instruction_title')}\n\n{_instruction_md()}"),
+                # Custom Prompts tab updates
+                gr.update(label=i18n("cp_filter_language"), choices=[("All", "All")] + cp_lang_choices),
+                gr.update(label=i18n("cp_filter_genre"), choices=[("All", "All")] + cp_genre_choices),
+                gr.update(value=i18n("cp_refresh_btn")),
+                gr.update(label=i18n("cp_library_table_label")),
+                gr.update(value=i18n("cp_use_btn")),
+                gr.update(value=i18n("cp_delete_btn")),
             ]
 
         lang_choice.change(
@@ -731,6 +1066,13 @@ def render_interface() -> gr.Blocks:
                 lang_choice,
                 example_choice,
                 instruction_md,
+                # Custom Prompts tab components
+                cp_filter_lang,
+                cp_filter_genre,
+                cp_refresh_btn,
+                cp_table,
+                cp_use_btn,
+                cp_delete_btn,
             ],
         )
 
@@ -773,6 +1115,63 @@ def render_interface() -> gr.Blocks:
                 seed_input,
             ],
             outputs=[output_audio],
+        )
+
+        # ── Custom Prompts tab handlers ──
+
+        # Create prompt
+        cp_create_btn.click(
+            fn=_create_prompt_handler,
+            inputs=[
+                cp_name, cp_language, cp_genre, cp_audio, cp_metadata,
+                cp_description, cp_auto_preprocess, cp_lyric_lang, cp_vocal_sep,
+            ],
+            outputs=[cp_create_status, cp_table],
+        )
+
+        # Refresh table
+        cp_refresh_btn.click(
+            fn=_refresh_prompt_table,
+            inputs=[cp_filter_lang, cp_filter_genre],
+            outputs=[cp_table],
+        )
+        cp_filter_lang.change(
+            fn=_refresh_prompt_table,
+            inputs=[cp_filter_lang, cp_filter_genre],
+            outputs=[cp_table],
+        )
+        cp_filter_genre.change(
+            fn=_refresh_prompt_table,
+            inputs=[cp_filter_lang, cp_filter_genre],
+            outputs=[cp_table],
+        )
+
+        # Table row selection → populate selected ID
+        cp_table.select(
+            fn=_on_table_select,
+            inputs=[cp_table],
+            outputs=[cp_selected_id],
+        )
+
+        # Preview audio for selected prompt
+        cp_selected_id.change(
+            fn=_preview_prompt_handler,
+            inputs=[cp_selected_id],
+            outputs=[cp_preview_audio],
+        )
+
+        # Use selected prompt → load into synthesis tab
+        cp_use_btn.click(
+            fn=_use_prompt_handler,
+            inputs=[cp_selected_id],
+            outputs=[prompt_audio, prompt_metadata, cp_action_status],
+        )
+
+        # Delete selected prompt
+        cp_delete_btn.click(
+            fn=_delete_prompt_handler,
+            inputs=[cp_selected_id],
+            outputs=[cp_action_status, cp_table],
         )
 
     return page

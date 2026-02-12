@@ -1,0 +1,13 @@
+[
+  {
+    "id": "en_rock_example",
+    "name": "en_rock",
+    "language": "English",
+    "genre": "rock",
+    "description": "English rock vocal demo (based on built-in English example)",
+    "audio_file": "prompt.mp3",
+    "metadata_file": "prompt_metadata.json",
+    "created_at": 1739318400.0,
+    "tags": ["rock", "english", "demo"]
+  }
+]
